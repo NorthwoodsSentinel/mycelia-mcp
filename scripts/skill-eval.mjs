@@ -8,7 +8,8 @@
 // (`scripts/verify-skills.mjs` `checkWiring` fails if it is). Isolation is
 // left to the caller, as in the source (see its note below).
 // A second edit (NOR-614): the opt-in `SKILL_EVAL_SETTING_SOURCES`, at
-// `settingSourcesArgs` below.
+// `settingSourcesArgs` below. A third (NOR-731): the claude runner's 5-minute
+// prompt-cache default, in `agentEnv`.
 // Record: PROVENANCE.md.
 //
 // Below this header the text is the source's own; a `#N` reference in it is
@@ -785,6 +786,15 @@ export function agentEnv(agent, source = process.env) {
     ) {
       env[key] = source[key];
     }
+  }
+  // OURS (NOR-731), not the Inspector's: the claude runner asks for the
+  // 5-minute prompt cache unless the caller chose a TTL (any value is kept).
+  // Eval sessions are short and rarely reuse a cache within the hour. A cost
+  // review of the fleet's eval runs found $681 of cache writes in $720 of eval
+  // cost, mostly 1-hour writes never reused; one proof pass with this setting
+  // scored the same (7/8) and wrote no 1-hour cache.
+  if (agent !== "copilot" && env.CLAUDE_CODE_PROMPT_CACHE_TTL === undefined) {
+    env.CLAUDE_CODE_PROMPT_CACHE_TTL = "5m";
   }
   return env;
 }

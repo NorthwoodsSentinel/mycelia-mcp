@@ -3,6 +3,7 @@
 // home directory in the `agentEnv` case is `/home/dev` (the source's is a
 // macOS one; the value is arbitrary). Its `#N` references, and "this repo",
 // mean the source repo. Added here (NOR-614): the `settingSourcesArgs` case.
+// Added here (NOR-731): three `agentEnv` cases for the prompt-cache default.
 // Record: PROVENANCE.md.
 //
 // Tests for the pure halves of the skill trigger eval (#2163).
@@ -1192,6 +1193,30 @@ test("agentEnv: mixed-case Windows base keys pass through with spelling intact",
   assert.equal(env.ComSpec, source.ComSpec);
   assert.equal(env.AppData, source.AppData);
   assert.ok(!("Anthropic_Api_Key" in env));
+});
+
+// NOR-731: the claude runner defaults to the 5-minute prompt cache; a caller's
+// value wins; copilot gets no such variable.
+test("agentEnv: claude defaults CLAUDE_CODE_PROMPT_CACHE_TTL to 5m when unset", () => {
+  const env = agentEnv("claude", { PATH: "/usr/bin" });
+  assert.equal(env.CLAUDE_CODE_PROMPT_CACHE_TTL, "5m");
+});
+
+test("agentEnv: claude keeps the caller's CLAUDE_CODE_PROMPT_CACHE_TTL", () => {
+  const env = agentEnv("claude", {
+    PATH: "/usr/bin",
+    CLAUDE_CODE_PROMPT_CACHE_TTL: "1h",
+  });
+  assert.equal(env.CLAUDE_CODE_PROMPT_CACHE_TTL, "1h");
+});
+
+test("agentEnv: copilot gets no CLAUDE_CODE_PROMPT_CACHE_TTL", () => {
+  const env = agentEnv("copilot", {
+    PATH: "/usr/bin",
+    CLAUDE_CODE_PROMPT_CACHE_TTL: "1h",
+  });
+  assert.ok(!("CLAUDE_CODE_PROMPT_CACHE_TTL" in env));
+  assert.ok(!("CLAUDE_CODE_PROMPT_CACHE_TTL" in agentEnv("copilot", {})));
 });
 
 test("runPrompt: spawned agent env is minimal plus the caller's overlay", async () => {
