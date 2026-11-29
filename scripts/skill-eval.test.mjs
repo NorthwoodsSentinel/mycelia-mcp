@@ -1200,6 +1200,8 @@ test("agentEnv: mixed-case Windows base keys pass through with spelling intact",
 test("agentEnv: claude defaults CLAUDE_CODE_PROMPT_CACHE_TTL to 5m when unset", () => {
   const env = agentEnv("claude", { PATH: "/usr/bin" });
   assert.equal(env.CLAUDE_CODE_PROMPT_CACHE_TTL, "5m");
+  // agentEnv treats every agent other than copilot as claude.
+  assert.equal(agentEnv("other", {}).CLAUDE_CODE_PROMPT_CACHE_TTL, "5m");
 });
 
 test("agentEnv: claude keeps the caller's CLAUDE_CODE_PROMPT_CACHE_TTL", () => {
