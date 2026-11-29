@@ -1208,6 +1208,9 @@ test("agentEnv: claude keeps the caller's CLAUDE_CODE_PROMPT_CACHE_TTL", () => {
     CLAUDE_CODE_PROMPT_CACHE_TTL: "1h",
   });
   assert.equal(env.CLAUDE_CODE_PROMPT_CACHE_TTL, "1h");
+  // An empty value is still the caller's choice: kept, not replaced.
+  const empty = agentEnv("claude", { CLAUDE_CODE_PROMPT_CACHE_TTL: "" });
+  assert.equal(empty.CLAUDE_CODE_PROMPT_CACHE_TTL, "");
 });
 
 test("agentEnv: copilot gets no CLAUDE_CODE_PROMPT_CACHE_TTL", () => {
