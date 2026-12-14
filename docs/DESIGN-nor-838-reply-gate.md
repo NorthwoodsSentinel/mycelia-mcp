@@ -61,6 +61,24 @@ What the block may contain is bounded, because the request body is written by an
 
 A request that is not a dispatch, a fetch that failed (`ok` is not `true`), and a reply with no string `body` all produce today's single block and nothing more.
 
+### 3.2a The command is checked before it is shown as usable
+
+Added after the first build, from a review note: a server process can have another HOME than the interactive shell, and a command that works in one can be absent in the other. A notice that offers a command which cannot be run sends the reader to a dead end with one reply slot at stake.
+
+The limit that shapes the check: this server never runs the command (3.2), and it cannot see the shell that will. So it does not try to predict that shell. It resolves the command's program, the first word of the setting, from its own environment, and then shows the program as the absolute path it resolved. What was checked is then exactly what gets run, whatever HOME or PATH the shell has.
+
+- `~/…`, `$HOME/…` and `${HOME}/…` are resolved from this process's HOME. No HOME: not ready.
+- An absolute path must be a regular file this process may execute.
+- A bare name is searched along this process's PATH, absolute entries only.
+- A relative path is refused: this server cannot know the folder it would be run from. Any program that is not a plain path or name after that (another variable, a quote, a shell operator) is refused as uncheckable, with the advice to name an absolute path.
+- The arguments after the program are kept as written and not examined.
+
+When the check fails the block carries a diagnostic in place of the command: the setting as configured, which check failed, the path that was looked at, and this process's HOME. It ends by saying the request is to be left unanswered until that is fixed. The refusal of 3.3 carries the same line. Nothing is posted in either case, so the slot stays free. The diagnostic shows host configuration and nothing a requester wrote.
+
+The check runs each time a notice or refusal is built, so a host that is fixed needs no restart. It is a handful of file-status calls.
+
+What it does not cover, stated so nobody reads more into "ready": what the program needs once it starts (its own files, its own credentials, the folder it must be run from). Only the program can check those; a readiness mode in the reply command itself is the place for that and is outside this repository.
+
 ### 3.3 The refusal, in `mycelia_respond`
 
 Before the POST, the client fetches the request (one GET). Then:
@@ -208,3 +226,5 @@ Filled as the rounds happen: the design review, the reviewer's adversarial cases
 3. Medium: with the command variable unset the offer named no command. Fixed as the reviewer's first remedy: the variable is a stated host precondition (3.2), and an unconfigured host is told so in fixed words.
 
 No third design round was run. Its only open subject would be finding 1, which a design edit cannot change. The two repairs are exercised by the reviewer's adversarial cases and by the audit of the code.
+
+**After the first build: one change from the author's live run and one from a review note.** The live run showed the block for a request that is not a well-formed dispatch saying both that no response would be posted and how to answer it; the command is no longer given there (3.2). A review note asked that the command be checked from the server's own runtime before it is shown as usable, with a test under different HOME values; that is 3.2a, tested with a replaced probe and with two real home folders. Neither was put through a further design round; both are in the code the audit reads.

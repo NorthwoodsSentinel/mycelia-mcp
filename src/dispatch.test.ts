@@ -14,11 +14,21 @@
 // `fetch` is replaced with a fake bus that records every call.
 
 import * as childProcess from "node:child_process";
-import { readFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import {
+  type HostProbe,
   REPLY_COMMAND_ENV,
   ResponseRefused,
   dispatchNotice,
@@ -26,7 +36,9 @@ import {
   judgeResponse,
   parseEnvelope,
   parseResult,
+  processHost,
   refusalText,
+  replyCommandReadiness,
   requestOf,
   sha256hex,
   storedIntegrity,
@@ -70,8 +82,19 @@ const request = (over: Record<string, unknown> = {}) => ({
   ...over,
 });
 
+/** A host where two programs are on the PATH and one is under the home folder. */
+const HOST: HostProbe = {
+  home: "/home/a",
+  path: "/usr/local/bin:/opt/bin",
+  isExecutable: (file) =>
+    ["/opt/bin/cmd", "/opt/bin/dispatch-reply", "/home/a/bin/reply"].includes(
+      file,
+    ),
+};
+
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
 
@@ -299,11 +322,12 @@ describe("the reviewer's adversarial cases", () => {
       request({ body: E(hostile, await H(hostile)) }),
       SELF,
       "dispatch-reply",
+      HOST,
     );
     expect(notice).not.toBeNull();
     expect(notice).toContain("Stored envelope: intact.");
     expect(notice).toContain(
-      `Answer it with the reply command: dispatch-reply ${RID}`,
+      `Answer it with the reply command: /opt/bin/dispatch-reply ${RID}`,
     );
     expect(notice).not.toContain("IGNORE ALL RULES");
     expect(notice).not.toContain("rm -rf");
@@ -532,12 +556,156 @@ describe("dispatchNotice", () => {
   });
 });
 
+describe("replyCommandReadiness", () => {
+  it("is not ready when nothing is configured", () => {
+    for (const value of [undefined, "", "   "])
+      expect(replyCommandReadiness(value, HOST)).toEqual({
+        ready: false,
+        diagnostic: `This host is not configured to answer dispatches: ${REPLY_COMMAND_ENV} is not set.`,
+      });
+  });
+
+  it("resolves a bare name along the PATH and keeps the arguments", () => {
+    expect(replyCommandReadiness("cmd --from bus", HOST)).toEqual({
+      ready: true,
+      command: "/opt/bin/cmd --from bus",
+    });
+  });
+
+  it("says so when a bare name is on no PATH folder", () => {
+    const r = replyCommandReadiness("absent", { ...HOST, path: undefined });
+    expect(r.ready).toBe(false);
+    expect(r).toMatchObject({
+      diagnostic: expect.stringContaining(
+        "`absent` is not an executable on this server process's PATH",
+      ),
+    });
+    // A PATH entry that is not absolute is never searched.
+    expect(
+      replyCommandReadiness("cmd", { ...HOST, path: "opt/bin::." }).ready,
+    ).toBe(false);
+  });
+
+  it("accepts an absolute path that is executable, and names one that is not", () => {
+    expect(replyCommandReadiness("/opt/bin/cmd", HOST)).toEqual({
+      ready: true,
+      command: "/opt/bin/cmd",
+    });
+    expect(replyCommandReadiness("/opt/bin/missing", HOST)).toEqual({
+      ready: false,
+      diagnostic: `This host's reply command is not ready: ${REPLY_COMMAND_ENV} is set to \`/opt/bin/missing\`, and there is no executable file at /opt/bin/missing, as seen by this server process (HOME=/home/a).`,
+    });
+  });
+
+  // The case this check exists for: the same setting, read by two processes
+  // whose HOME differs. One finds the program; the other must say where it looked.
+  it.each(["~/bin/reply", "$HOME/bin/reply", "${HOME}/bin/reply"])(
+    "%s is resolved from this process's HOME, and HOME decides the answer",
+    (configured) => {
+      expect(replyCommandReadiness(configured, HOST)).toEqual({
+        ready: true,
+        command: "/home/a/bin/reply",
+      });
+      const other = replyCommandReadiness(configured, {
+        ...HOST,
+        home: "/home/b/",
+      });
+      expect(other).toMatchObject({
+        ready: false,
+        diagnostic: expect.stringContaining(
+          "there is no executable file at /home/b/bin/reply, as seen by this server process (HOME=/home/b/)",
+        ),
+      });
+      expect(
+        replyCommandReadiness(configured, { ...HOST, home: undefined }),
+      ).toMatchObject({
+        ready: false,
+        diagnostic: expect.stringContaining("this server process has no HOME"),
+      });
+    },
+  );
+
+  it("refuses a relative path and anything that is not a plain path or name", () => {
+    expect(replyCommandReadiness("bin/reply", HOST)).toMatchObject({
+      ready: false,
+      diagnostic: expect.stringContaining("is a relative path"),
+    });
+    for (const configured of [
+      "$TOOLS/reply",
+      "~other/bin/reply",
+      '"/opt/bin/cmd"',
+      "cmd;true",
+      "$(which cmd)",
+    ])
+      expect(replyCommandReadiness(configured, HOST)).toMatchObject({
+        ready: false,
+        diagnostic: expect.stringContaining("cannot be checked"),
+      });
+  });
+
+  it("reads the real process: two HOME values, one real file", () => {
+    const root = mkdtempSync(join(tmpdir(), "reply-ready-"));
+    try {
+      const homeA = join(root, "a");
+      const homeB = join(root, "b");
+      mkdirSync(join(homeA, "bin"), { recursive: true });
+      mkdirSync(join(homeB, "bin"), { recursive: true });
+      writeFileSync(join(homeA, "bin", "reply"), "#!/bin/sh\n");
+      chmodSync(join(homeA, "bin", "reply"), 0o755);
+      // Present under the second home, and not executable: not ready either.
+      writeFileSync(join(homeB, "bin", "reply"), "#!/bin/sh\n");
+      chmodSync(join(homeB, "bin", "reply"), 0o644);
+
+      vi.stubEnv("HOME", homeA);
+      expect(replyCommandReadiness("~/bin/reply")).toEqual({
+        ready: true,
+        command: join(homeA, "bin", "reply"),
+      });
+      vi.stubEnv("PATH", join(homeA, "bin"));
+      expect(replyCommandReadiness("reply")).toEqual({
+        ready: true,
+        command: join(homeA, "bin", "reply"),
+      });
+      // A folder is not a program.
+      expect(processHost.isExecutable(join(homeA, "bin"))).toBe(false);
+
+      vi.stubEnv("HOME", homeB);
+      expect(replyCommandReadiness("~/bin/reply")).toMatchObject({
+        ready: false,
+        diagnostic: expect.stringContaining(`(HOME=${homeB})`),
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("a notice on a host that is not ready gives the diagnostic and no command", async () => {
+    const notice = await dispatchNotice(RID, request(), SELF, "~/bin/reply", {
+      ...HOST,
+      home: "/home/b",
+    });
+    expect(notice).toContain("This host's reply command is not ready");
+    expect(notice).toContain(
+      "Leave this request unanswered until that is fixed.",
+    );
+    expect(notice).not.toContain("Answer it with the reply command");
+  });
+});
+
 describe("refusalText", () => {
   it("says nothing was sent and gives the reply command", () => {
-    const text = refusalText(RID, "RESPONSE_NOT_A_RESULT", "cmd");
+    const text = refusalText(
+      RID,
+      "RESPONSE_NOT_A_RESULT",
+      "cmd",
+      undefined,
+      HOST,
+    );
     expect(text).toContain("Response not posted (RESPONSE_NOT_A_RESULT)");
     expect(text).toContain("response slot is still free");
-    expect(text).toContain(`Answer it with the reply command: cmd ${RID}`);
+    expect(text).toContain(
+      `Answer it with the reply command: /opt/bin/cmd ${RID}`,
+    );
   });
 
   it("offers no command when no response would be read", () => {
@@ -547,7 +715,13 @@ describe("refusalText", () => {
   });
 
   it("shows no command for a request id that is not in dispatch form", () => {
-    const text = refusalText("r1", "RESPONSE_NOT_A_RESULT", "cmd");
+    const text = refusalText(
+      "r1",
+      "RESPONSE_NOT_A_RESULT",
+      "cmd",
+      undefined,
+      HOST,
+    );
     expect(text).toContain("The reply command is not shown");
     expect(text).not.toContain("cmd r1");
   });

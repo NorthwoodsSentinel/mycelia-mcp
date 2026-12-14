@@ -163,8 +163,12 @@ export const SMOKE_DISPATCH = (() => {
   return {
     request,
     id,
-    /** The command the server under test is told to show; never run. */
-    command: "smoke-reply-command",
+    /**
+     * The command the server under test is told to show; never run. The
+     * server shows it only when its program is an executable it can find, so
+     * this is one that certainly exists: the Node running this script.
+     */
+    command: process.execPath,
     body: `NOR129-DISPATCH v1\nID: ${id}\nTO: ${SMOKE_AGENT.name.toLowerCase()}\nAUTHORITY: NONE\nPAYLOAD-SHA256: ${hash}\n\n${payload}`,
     result: `NOR129-RESULT v1 id=${id} request=${request} payload_sha256=${hash} state=COMPLETE\n\nCHECKPOINT: ${id}\nFINISHED: the smoke\nSTATE: COMPLETE\nRESULT: a synthetic result\nNEXT: nothing`,
   };

@@ -76,6 +76,8 @@ export MYCELIA_DISPATCH_REPLY_COMMAND=<the host's reply command>   # optional
 
 The value is shown as text in the notice, followed by the request id; **this server never runs it**. On a host where the variable is not set, the notice says the host is not configured to answer dispatches and names the variable; prose is still refused.
 
+**The command is checked before it is shown.** The shell that will run it may not have this server's `HOME` or `PATH`, so the server resolves the command's program (the first word) from its own environment and shows it as an absolute path: `~/…` and `$HOME/…` from the server's `HOME`, a bare name along the server's `PATH`. If the program is not an executable file the server can find, or is a relative path, or is anything other than a plain path or name, the notice gives a diagnostic in place of the command (the setting, what was looked for and where, and the server's `HOME`) and says to leave the request unanswered until that is fixed. The simplest setting is an absolute path. The check covers finding the program, not what the program needs once it runs.
+
 What this does not cover: a caller that posts to the Mycelia API without going through this server. Refusing a malformed response at the API is a separate piece of work. The rules are in `src/dispatch.ts`; the design is `docs/DESIGN-nor-838-reply-gate.md`.
 
 #### A rotated key: the key file

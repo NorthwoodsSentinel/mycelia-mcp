@@ -13,7 +13,17 @@
  *   - `mycelia_respond` refuses, before any POST, a response the sender's poller
  *     would not accept (`judgeResponse`, `refusalText`).
  *
- * Pure functions: no MCP types, no HTTP. The tool file and the client file both
+ * THE REPLY COMMAND IS CHECKED BEFORE IT IS SHOWN, AND NEVER RUN. The host's
+ * command is run later by the agent's shell, which this process cannot see and
+ * which may have another HOME or PATH. So `replyCommandReadiness` resolves the
+ * command's program from this process's own environment and the notice shows
+ * the resolved absolute path: what was checked is then what is run, whatever
+ * the shell's environment is. When it cannot be resolved the notice gives the
+ * reason and no command. What the program itself needs once started (its own
+ * files, its own key) is outside what this server can check.
+ *
+ * No MCP types, no HTTP; the readiness check is the only code here that
+ * touches the filesystem, through a probe a test can replace. The tool file and the client file both
  * import from here.
  *
  * THE PARSERS ARE A PORT. `parseEnvelope`, `parseResult`, `storedIntegrity` and
@@ -31,6 +41,8 @@
  * The request body is read by a model; a notice that quoted it would carry
  * whatever its author wrote.
  */
+
+import { accessSync, constants, statSync } from "node:fs";
 
 export const DISPATCH_HEADER = "NOR129-DISPATCH v1";
 /** The environment variable a host sets to the command that writes a canonical result. */
@@ -277,14 +289,107 @@ export async function judgeResponse(
   return { post: true, dispatch: true };
 }
 
-/** The reply command line for this request, or the fixed words for a host that has none. */
-function commandLine(requestId: string, replyCommand: string | undefined) {
-  const command = replyCommand?.trim();
-  if (!command)
-    return `This host is not configured to answer dispatches: ${REPLY_COMMAND_ENV} is not set. Leave this request unanswered until it is.`;
+/** What the readiness check may ask of the host. A test replaces it. */
+export interface HostProbe {
+  home: string | undefined;
+  path: string | undefined;
+  /** Is there a regular file here that this process may execute? */
+  isExecutable(file: string): boolean;
+}
+
+/** This process's own environment and filesystem, read at the time of the check. */
+export const processHost: HostProbe = {
+  get home() {
+    return process.env.HOME;
+  },
+  get path() {
+    return process.env.PATH;
+  },
+  isExecutable(file) {
+    try {
+      accessSync(file, constants.X_OK);
+      return statSync(file).isFile();
+    } catch {
+      return false;
+    }
+  },
+};
+
+export type Readiness =
+  | { ready: true; command: string }
+  | { ready: false; diagnostic: string };
+
+const notReady = (diagnostic: string): Readiness => ({
+  ready: false,
+  diagnostic,
+});
+
+/**
+ * Can the host's reply command be shown as usable? Its program (the first
+ * word) is resolved from this process's environment: `~/`, `$HOME/` and
+ * `${HOME}/` from this process's HOME, a bare name along this process's
+ * PATH. `command` in the answer has the program as an absolute path.
+ */
+export function replyCommandReadiness(
+  replyCommand: string | undefined,
+  host: HostProbe = processHost,
+): Readiness {
+  const configured = replyCommand?.trim();
+  if (!configured)
+    return notReady(
+      `This host is not configured to answer dispatches: ${REPLY_COMMAND_ENV} is not set.`,
+    );
+  const said = `This host's reply command is not ready: ${REPLY_COMMAND_ENV} is set to \`${configured}\``;
+  const word = /^\S+/.exec(configured)?.[0] ?? "";
+  const rest = configured.slice(word.length);
+  let program = word;
+  const homeForm = /^(?:~|\$HOME|\$\{HOME\})(?=\/)/.exec(word);
+  if (homeForm) {
+    if (!host.home)
+      return notReady(
+        `${said}, which starts at the home directory, and this server process has no HOME.`,
+      );
+    program = host.home.replace(/\/+$/, "") + word.slice(homeForm[0].length);
+  }
+  if (/[$`'"~;|&<>()]/.test(program))
+    return notReady(
+      `${said}, and its program \`${word}\` cannot be checked because it is not a plain path or name. Name the program by an absolute path.`,
+    );
+  const seenAs = `as seen by this server process (HOME=${host.home ?? "unset"})`;
+  if (program.includes("/")) {
+    if (!program.startsWith("/"))
+      return notReady(
+        `${said}, and \`${word}\` is a relative path: this server cannot know which folder it will be run from. Name the program by an absolute path.`,
+      );
+    if (!host.isExecutable(program))
+      return notReady(
+        `${said}, and there is no executable file at ${program}, ${seenAs}.`,
+      );
+    return { ready: true, command: program + rest };
+  }
+  for (const dir of (host.path ?? "").split(":")) {
+    if (!dir.startsWith("/")) continue;
+    const candidate = `${dir.replace(/\/+$/, "")}/${program}`;
+    if (host.isExecutable(candidate))
+      return { ready: true, command: candidate + rest };
+  }
+  return notReady(
+    `${said}, and \`${word}\` is not an executable on this server process's PATH, ${seenAs}.`,
+  );
+}
+
+/** The reply command line for this request, or the reason there is none. */
+function commandLine(
+  requestId: string,
+  replyCommand: string | undefined,
+  host: HostProbe,
+) {
+  const readiness = replyCommandReadiness(replyCommand, host);
+  if (!readiness.ready)
+    return `${readiness.diagnostic} Leave this request unanswered until that is fixed.`;
   if (!REQUEST_ID_RE.test(requestId))
     return "The reply command is not shown: the request id is not in the form a dispatch has.";
-  return `Answer it with the reply command: ${command} ${requestId}`;
+  return `Answer it with the reply command: ${readiness.command} ${requestId}`;
 }
 
 const INTEGRITY_WORDS: Record<Integrity, string> = {
@@ -304,6 +409,7 @@ export async function dispatchNotice(
   request: unknown,
   self: Self,
   replyCommand: string | undefined,
+  host: HostProbe = processHost,
 ): Promise<string | null> {
   if (!isRecord(request) || !isDispatch(request.body)) return null;
   const seen = await inspect(requestId, request, self);
@@ -326,7 +432,7 @@ export async function dispatchNotice(
     );
     return lines.join("\n");
   }
-  lines.push(commandLine(requestId, replyCommand));
+  lines.push(commandLine(requestId, replyCommand, host));
   return lines.join("\n");
 }
 
@@ -358,6 +464,7 @@ export function refusalText(
   reason: RefusalReason,
   replyCommand: string | undefined,
   code?: unknown,
+  host: HostProbe = processHost,
 ): string {
   const head = `Response not posted (${reason}): ${REASON_WORDS[reason]}`;
   if (reason === "NOT_A_WELL_FORMED_DISPATCH")
@@ -371,7 +478,7 @@ export function refusalText(
         : "";
     return `${head}${shown} Nothing was sent.`;
   }
-  return `${head} Nothing was sent, and the request's response slot is still free.\n${commandLine(requestId, replyCommand)}`;
+  return `${head} Nothing was sent, and the request's response slot is still free.\n${commandLine(requestId, replyCommand, host)}`;
 }
 
 /** Thrown by the client when a response is refused before the POST. */
