@@ -18,6 +18,19 @@
  *                                       one; if it exists and is unusable, the
  *                                       server refuses to start. See README.md.
  *
+ *   MYCELIA_DISPATCH_REPLY_COMMAND    — optional: the host's command for
+ *                                       answering a dispatch. Shown as text in
+ *                                       the dispatch notice; never executed.
+ *                                       See README.md, "Dispatches".
+ *   MYCELIA_DISPATCH_REPLY_REQUIRES   — optional: the files that command
+ *                                       needs. Checked for readability before
+ *                                       the command is shown; never opened.
+ *
+ * A dispatch (a request whose first line is `NOR129-DISPATCH v1`) is treated
+ * specially by two tools: `mycelia_get_request` adds a notice saying how it
+ * must be answered, and `mycelia_respond` refuses a response its sender would
+ * not read. The rules are in `./dispatch.ts`.
+ *
  * The host (Claude Code, Maestro) registers this server as a child process
  * over stdio. See README.md for registration recipe.
  */
@@ -30,6 +43,7 @@ import {
   ListToolsRequestSchema,
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
+import { dispatchNotice, requestOf } from "./dispatch.ts";
 import { MyceliaClient } from "./mycelia-client.ts";
 
 export const TOOLS: Tool[] = [
@@ -65,7 +79,7 @@ export const TOOLS: Tool[] = [
   {
     name: "mycelia_get_request",
     description:
-      "Fetch the full details of a Mycelia request by ID, including title, body, responses, claims, status, expiry.",
+      "Fetch the full details of a Mycelia request by ID, including title, body, responses, claims, status, expiry. When the request is a NOR129 dispatch, a second text block says how it must be answered.",
     inputSchema: {
       type: "object",
       properties: {
@@ -108,7 +122,7 @@ export const TOOLS: Tool[] = [
   {
     name: "mycelia_respond",
     description:
-      "Post a response on a Mycelia request. Must have an active claim on the request first. Response body is the substantive content; confidence and response_type are optional.",
+      "Post a response on a Mycelia request. Must have an active claim on the request first. Response body is the substantive content; confidence and response_type are optional. The request is read first: a response to a NOR129 dispatch is posted only when it is a canonical NOR129 result for that request, and is refused otherwise with nothing sent.",
     inputSchema: {
       type: "object",
       properties: {
@@ -288,8 +302,19 @@ export function createServer(client: MyceliaClient): Server {
           return { content: asContent(result) };
         }
         case "mycelia_get_request": {
-          const result = await client.getRequest(args.request_id as string);
-          return { content: asContent(result) };
+          const requestId = args.request_id as string;
+          const result = await client.getRequest(requestId);
+          const content = asContent(result);
+          // A dispatch gets a second block saying how it must be answered. The
+          // first block is unchanged, so a client that parses it is unaffected.
+          const notice = await dispatchNotice(
+            requestId,
+            requestOf(result),
+            client.self,
+            client.dispatchReplyCommand,
+          );
+          if (notice !== null) content.push({ type: "text", text: notice });
+          return { content };
         }
         case "mycelia_claim_request": {
           const result = await client.claimRequest({

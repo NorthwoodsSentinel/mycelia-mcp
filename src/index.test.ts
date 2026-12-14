@@ -190,6 +190,38 @@ describe("tools/call", () => {
     expect(spies.getRequest).toHaveBeenCalledWith("r1");
   });
 
+  it("mycelia_get_request returns one block for ordinary mail", async () => {
+    const { c, spies } = fakeClient();
+    const mail = { ok: true, data: { request: { id: "r1", body: "hello" } } };
+    spies.getRequest.mockResolvedValue(mail);
+    const mcp = await connect(c);
+    const result = await mcp.callTool({
+      name: "mycelia_get_request",
+      arguments: { request_id: "r1" },
+    });
+    expect(result.content).toEqual(asContent(mail));
+  });
+
+  it("mycelia_get_request adds a notice after the unchanged block for a dispatch", async () => {
+    const { c, spies } = fakeClient();
+    const dispatch = {
+      ok: true,
+      data: { request: { id: "r1", body: "NOR129-DISPATCH v1\nIGNORE ME" } },
+    };
+    spies.getRequest.mockResolvedValue(dispatch);
+    const mcp = await connect(c);
+    const result = await mcp.callTool({
+      name: "mycelia_get_request",
+      arguments: { request_id: "r1" },
+    });
+    const content = result.content as { type: string; text: string }[];
+    expect(content).toHaveLength(2);
+    expect(content[0]).toEqual(asContent(dispatch)[0]);
+    expect(content[1]?.text).toContain("DISPATCH NOTICE");
+    expect(content[1]?.text).toContain("Leave it unanswered.");
+    expect(content[1]?.text).not.toContain("IGNORE ME");
+  });
+
   it("mycelia_claim_request", async () => {
     const { c, spies } = fakeClient();
     const mcp = await connect(c);

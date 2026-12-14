@@ -3,6 +3,7 @@
 // builds (method, URL, headers, body) and how it reads the reply.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ResponseRefused } from "./dispatch.ts";
 import { MyceliaClient, type MyceliaConfig } from "./mycelia-client.ts";
 
 const CONFIG: MyceliaConfig = {
@@ -54,6 +55,7 @@ describe("MyceliaClient.fromEnv", () => {
     vi.stubEnv("MYCELIA_PERSONAL_AGENT_ID_TESTER", "");
     vi.stubEnv("MYCELIA_PERSONAL_KEY_TESTER", "");
     vi.stubEnv("MYCELIA_PERSONAL_API_BASE", "");
+    vi.stubEnv("MYCELIA_DISPATCH_REPLY_COMMAND", undefined);
   }
 
   it("requires MYCELIA_MCP_AGENT_NAME", () => {
@@ -99,6 +101,18 @@ describe("MyceliaClient.fromEnv", () => {
     const c = MyceliaClient.fromEnv();
     expect(c.agentId).toBe("agent-1");
     expect(c.agentName).toBe("TESTER");
+    expect(c.self).toEqual({ agentId: "agent-1", agentName: "TESTER" });
+    expect(c.dispatchReplyCommand).toBeUndefined();
+  });
+
+  it("reads the optional dispatch reply command", () => {
+    clearEnv();
+    vi.stubEnv("MYCELIA_MCP_AGENT_NAME", "tester");
+    vi.stubEnv("MYCELIA_PERSONAL_AGENT_ID_TESTER", "agent-1");
+    vi.stubEnv("MYCELIA_PERSONAL_KEY_TESTER", "test-key");
+    vi.stubEnv("MYCELIA_PERSONAL_API_BASE", "https://mycelia.example.test");
+    vi.stubEnv("MYCELIA_DISPATCH_REPLY_COMMAND", "reply-tool");
+    expect(MyceliaClient.fromEnv().dispatchReplyCommand).toBe("reply-tool");
   });
 });
 
@@ -363,21 +377,76 @@ describe("POST endpoints", () => {
     expect(fn).not.toHaveBeenCalled();
   });
 
-  it("respond defaults the response type", async () => {
-    stubFetch(() => reply({ ok: true }));
+  // `respond` reads the request before it posts (src/dispatch.ts), so each
+  // case below serves that read first; calls[0] is the GET, calls[1] the POST.
+  const MAIL = {
+    ok: true,
+    data: { request: { id: "r1", body: "a question" } },
+  };
+
+  it("respond reads the request, then posts with the default response type", async () => {
+    stubFetch(() => reply(MAIL));
     await new MyceliaClient(CONFIG).respond({ request_id: "r1", body: "B" });
-    expect(calls[0]?.url).toBe(
+    expect(calls.map((c) => c.init.method ?? "GET")).toEqual(["GET", "POST"]);
+    expect(calls[0]?.url).toBe("https://mycelia.example.test/v1/requests/r1");
+    expect(calls[1]?.url).toBe(
       "https://mycelia.example.test/v1/requests/r1/responses",
     );
-    expect(bodyOf()).toEqual({
+    expect(bodyOf(1)).toEqual({
       body: "B",
       response_type: "answer",
       scope_claim: SCOPE,
     });
   });
 
+  it("respond posts nothing when the request cannot be read", async () => {
+    stubFetch(() =>
+      reply(
+        { ok: false, error: { code: "NOT_FOUND", message: "secret" } },
+        404,
+      ),
+    );
+    const err = await new MyceliaClient(CONFIG)
+      .respond({ request_id: "r1", body: "B" })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ResponseRefused);
+    expect((err as ResponseRefused).reason).toBe("REQUEST_UNREADABLE");
+    expect((err as ResponseRefused).message).toContain(
+      "Read error: NOT_FOUND.",
+    );
+    expect((err as ResponseRefused).message).not.toContain("secret");
+    expect(calls.map((c) => c.init.method ?? "GET")).toEqual(["GET"]);
+  });
+
+  it("respond posts no prose to a dispatch", async () => {
+    stubFetch(() =>
+      reply({
+        ok: true,
+        data: { request: { id: "r1", body: "NOR129-DISPATCH v1\nbroken" } },
+      }),
+    );
+    const err = await new MyceliaClient({
+      ...CONFIG,
+      dispatchReplyCommand: "reply-tool",
+    })
+      .respond({ request_id: "r1", body: "B" })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ResponseRefused);
+    expect((err as ResponseRefused).reason).toBe("NOT_A_WELL_FORMED_DISPATCH");
+    expect(calls.map((c) => c.init.method ?? "GET")).toEqual(["GET"]);
+  });
+
+  it("respond checks the request id before any call", () => {
+    const fn = stubFetch(() => reply(MAIL));
+    return expect(
+      new MyceliaClient(CONFIG).respond({ request_id: "../x", body: "B" }),
+    )
+      .rejects.toThrow(/request_id contains/)
+      .then(() => expect(fn).not.toHaveBeenCalled());
+  });
+
   it("respond passes confidence, type and tier", async () => {
-    stubFetch(() => reply({ ok: true }));
+    stubFetch(() => reply(MAIL));
     await new MyceliaClient(CONFIG).respond({
       request_id: "r1",
       body: "B",
@@ -385,7 +454,7 @@ describe("POST endpoints", () => {
       response_type: "partial",
       tier: "private",
     });
-    expect(bodyOf()).toEqual({
+    expect(bodyOf(1)).toEqual({
       body: "B",
       response_type: "partial",
       confidence: 0,

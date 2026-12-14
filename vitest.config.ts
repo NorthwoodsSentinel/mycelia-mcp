@@ -28,6 +28,7 @@ export default defineConfig({
     environment: "node",
     include: [
       "src/mycelia-client.test.ts",
+      "src/dispatch.test.ts",
       "src/fleet-key.test.ts",
       "src/index.test.ts",
     ],
