@@ -76,7 +76,17 @@ export MYCELIA_DISPATCH_REPLY_COMMAND=<the host's reply command>   # optional
 
 The value is shown as text in the notice, followed by the request id; **this server never runs it**. On a host where the variable is not set, the notice says the host is not configured to answer dispatches and names the variable; prose is still refused.
 
-**The command is checked before it is shown.** The shell that will run it may not have this server's `HOME` or `PATH`, so the server resolves the command's program (the first word) from its own environment and shows it as an absolute path: `~/…` and `$HOME/…` from the server's `HOME`, a bare name along the server's `PATH`. If the program is not an executable file the server can find, or is a relative path, or is anything other than a plain path or name, the notice gives a diagnostic in place of the command (the setting, what was looked for and where, and the server's `HOME`) and says to leave the request unanswered until that is fixed. The simplest setting is an absolute path. The check covers finding the program, not what the program needs once it runs.
+**The command is checked before it is shown.** The shell that will run it may not have this server's `HOME` or `PATH`, so the server resolves the command's program (the first word) from its own environment and shows it as an absolute path: `~/…` and `$HOME/…` from the server's `HOME`, a bare name along the server's `PATH`. If the program is not an executable file the server can find, or is a relative path, or is anything other than a plain path or name, the notice gives a diagnostic in place of the command (the setting, what was looked for and where, and the server's `HOME`) and says to leave the request unanswered until that is fixed. The simplest setting is an absolute path, and one with no spaces: a resolved path a shell would not take literally is refused.
+
+**Finding the program is not the same as the program being able to answer.** A reply command reads a credential from somewhere, and that source can be missing where the program is present, for example a key file under a home folder when the server runs with another `HOME`. The server cannot know what your reply command needs, so tell it:
+
+```bash
+export MYCELIA_DISPATCH_REPLY_REQUIRES=<file>:<file>   # optional; absolute, or starting ~/
+```
+
+Once the program is found, each listed file must be a readable file as seen by the server process. If one is not, the notice gives no command: it says the program was found, names the entry and the path it looked at, and says to leave the request unanswered until that is fixed. The server asks only whether a file is readable. **It never opens one, and no file's contents appear anywhere.** When the list is not set, the command is shown with a line saying that only the program was checked.
+
+Not checked, in any configuration: whether a credential is valid, a credential that is not a file (a variable in the agent's shell, a helper, a keychain), anything the host did not list, and what the agent's own shell sees if its environment differs from the server's. Only the reply command itself can check those.
 
 What this does not cover: a caller that posts to the Mycelia API without going through this server. Refusing a malformed response at the API is a separate piece of work. The rules are in `src/dispatch.ts`; the design is `docs/DESIGN-nor-838-reply-gate.md`.
 

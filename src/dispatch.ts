@@ -19,8 +19,16 @@
  * command's program from this process's own environment and the notice shows
  * the resolved absolute path: what was checked is then what is run, whatever
  * the shell's environment is. When it cannot be resolved the notice gives the
- * reason and no command. What the program itself needs once started (its own
- * files, its own key) is outside what this server can check.
+ * reason and no command.
+ *
+ * FINDING THE PROGRAM IS NOT THE SAME AS THE PROGRAM BEING ABLE TO ANSWER. A
+ * reply command reads a credential from somewhere, often under a home folder,
+ * and the program can be present where that source is not. This server cannot
+ * know what a foreign program needs, so the host says: MYCELIA_DISPATCH_REPLY_REQUIRES
+ * lists the files. Each must be a readable file as seen from this process; a
+ * file is never opened and its contents never appear anywhere. When the list
+ * is not set, the notice says that only the program was checked. Whether a
+ * credential is valid is outside what this server can check.
  *
  * No MCP types, no HTTP; the readiness check is the only code here that
  * touches the filesystem, through a probe a test can replace. The tool file and the client file both
@@ -47,6 +55,12 @@ import { accessSync, constants, statSync } from "node:fs";
 export const DISPATCH_HEADER = "NOR129-DISPATCH v1";
 /** The environment variable a host sets to the command that writes a canonical result. */
 export const REPLY_COMMAND_ENV = "MYCELIA_DISPATCH_REPLY_COMMAND";
+
+/**
+ * The environment variable a host sets to the files its reply command needs,
+ * separated by `:`. Each is an absolute path or starts at the home folder.
+ */
+export const REPLY_REQUIRES_ENV = "MYCELIA_DISPATCH_REPLY_REQUIRES";
 
 const DISPATCH_ID_RE = /^[A-Z0-9][A-Z0-9-]{2,63}$/;
 /** A bus request id as the poller accepts it for a dispatch: a lower-case canonical UUID. */
@@ -293,8 +307,21 @@ export async function judgeResponse(
 export interface HostProbe {
   home: string | undefined;
   path: string | undefined;
+  /** The host's list of files the reply command needs (`REPLY_REQUIRES_ENV`). */
+  requires: string | undefined;
   /** Is there a regular file here that this process may execute? */
   isExecutable(file: string): boolean;
+  /** Is there a regular file here that this process may read? It is not opened. */
+  isReadable(file: string): boolean;
+}
+
+function fileAllows(file: string, mode: number): boolean {
+  try {
+    accessSync(file, mode);
+    return statSync(file).isFile();
+  } catch {
+    return false;
+  }
 }
 
 /** This process's own environment and filesystem, read at the time of the check. */
@@ -305,19 +332,57 @@ export const processHost: HostProbe = {
   get path() {
     return process.env.PATH;
   },
-  isExecutable(file) {
-    try {
-      accessSync(file, constants.X_OK);
-      return statSync(file).isFile();
-    } catch {
-      return false;
-    }
+  get requires() {
+    return process.env[REPLY_REQUIRES_ENV];
   },
+  isExecutable: (file) => fileAllows(file, constants.X_OK),
+  isReadable: (file) => fileAllows(file, constants.R_OK),
 };
 
+/**
+ * `ready` means the program was found and every file the host listed is
+ * readable. `sourcesChecked` is false when the host listed none: the program
+ * was found and nothing is known about what it needs.
+ */
 export type Readiness =
-  | { ready: true; command: string }
+  | { ready: true; command: string; sourcesChecked: boolean }
   | { ready: false; diagnostic: string };
+
+const HOME_FORM_RE = /^(?:~|\$HOME|\$\{HOME\})(?=\/)/;
+
+/**
+ * The second check, made only once the program is found: every file the host
+ * says the reply command needs is a readable file from this process.
+ */
+function requiredFiles(command: string, host: HostProbe): Readiness {
+  const entries = (host.requires ?? "")
+    .split(":")
+    .map((e) => e.trim())
+    .filter((e) => e !== "");
+  if (entries.length === 0)
+    return { ready: true, command, sourcesChecked: false };
+  const found = `This host's reply command was found (${command.split(/[ \t]/)[0]}) and is not ready to answer: ${REPLY_REQUIRES_ENV} lists \``;
+  const seenAs = `as seen by this server process (HOME=${host.home ?? "unset"})`;
+  for (const entry of entries) {
+    const homeForm = HOME_FORM_RE.exec(entry);
+    if (homeForm && !host.home)
+      return notReady(
+        `${found}${entry}\`, which starts at the home directory, and this server process has no HOME.`,
+      );
+    const file = homeForm
+      ? (host.home ?? "").replace(/\/+$/, "") + entry.slice(homeForm[0].length)
+      : entry;
+    if (!file.startsWith("/") || /[$~]/.test(file))
+      return notReady(
+        `${found}${entry}\`, which is not an absolute path and does not start at the home directory.`,
+      );
+    if (!host.isReadable(file))
+      return notReady(
+        `${found}${entry}\`, and there is no readable file at ${file}, ${seenAs}. This server does not open that file.`,
+      );
+  }
+  return { ready: true, command, sourcesChecked: true };
+}
 
 const notReady = (diagnostic: string): Readiness => ({
   ready: false,
@@ -340,10 +405,10 @@ export function replyCommandReadiness(
       `This host is not configured to answer dispatches: ${REPLY_COMMAND_ENV} is not set.`,
     );
   const said = `This host's reply command is not ready: ${REPLY_COMMAND_ENV} is set to \`${configured}\``;
-  const word = /^\S+/.exec(configured)?.[0] ?? "";
+  const word = /^[^ \t]+/.exec(configured)?.[0] ?? "";
   const rest = configured.slice(word.length);
   let program = word;
-  const homeForm = /^(?:~|\$HOME|\$\{HOME\})(?=\/)/.exec(word);
+  const homeForm = HOME_FORM_RE.exec(word);
   if (homeForm) {
     if (!host.home)
       return notReady(
@@ -356,22 +421,33 @@ export function replyCommandReadiness(
       `${said}, and its program \`${word}\` cannot be checked because it is not a plain path or name. Name the program by an absolute path.`,
     );
   const seenAs = `as seen by this server process (HOME=${host.home ?? "unset"})`;
+  // The resolved path is shown for a shell to run. A space or any other
+  // character a shell does not take literally would make the shell run
+  // something other than the file that was checked.
+  const literal = (file: string) => /^[A-Za-z0-9_./+@:,%-]+$/.test(file);
+  const notLiteral = (file: string) =>
+    notReady(
+      `${said}, and its program resolves to a path a shell would not take literally (${JSON.stringify(file)}), ${seenAs}. Install the program at a path with no spaces or special characters.`,
+    );
   if (program.includes("/")) {
     if (!program.startsWith("/"))
       return notReady(
         `${said}, and \`${word}\` is a relative path: this server cannot know which folder it will be run from. Name the program by an absolute path.`,
       );
+    if (!literal(program)) return notLiteral(program);
     if (!host.isExecutable(program))
       return notReady(
         `${said}, and there is no executable file at ${program}, ${seenAs}.`,
       );
-    return { ready: true, command: program + rest };
+    return requiredFiles(program + rest, host);
   }
   for (const dir of (host.path ?? "").split(":")) {
     if (!dir.startsWith("/")) continue;
     const candidate = `${dir.replace(/\/+$/, "")}/${program}`;
     if (host.isExecutable(candidate))
-      return { ready: true, command: candidate + rest };
+      return literal(candidate)
+        ? requiredFiles(candidate + rest, host)
+        : notLiteral(candidate);
   }
   return notReady(
     `${said}, and \`${word}\` is not an executable on this server process's PATH, ${seenAs}.`,
@@ -389,7 +465,10 @@ function commandLine(
     return `${readiness.diagnostic} Leave this request unanswered until that is fixed.`;
   if (!REQUEST_ID_RE.test(requestId))
     return "The reply command is not shown: the request id is not in the form a dispatch has.";
-  return `Answer it with the reply command: ${readiness.command} ${requestId}`;
+  const line = `Answer it with the reply command: ${readiness.command} ${requestId}`;
+  return readiness.sourcesChecked
+    ? line
+    : `${line}\nOnly the program was checked. The files it needs were not: ${REPLY_REQUIRES_ENV} is not set.`;
 }
 
 const INTEGRITY_WORDS: Record<Integrity, string> = {

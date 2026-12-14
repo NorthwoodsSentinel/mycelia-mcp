@@ -30,6 +30,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import {
   type HostProbe,
   REPLY_COMMAND_ENV,
+  REPLY_REQUIRES_ENV,
   ResponseRefused,
   dispatchNotice,
   isDispatch,
@@ -86,6 +87,9 @@ const request = (over: Record<string, unknown> = {}) => ({
 const HOST: HostProbe = {
   home: "/home/a",
   path: "/usr/local/bin:/opt/bin",
+  requires: undefined,
+  isReadable: (file) =>
+    ["/home/a/.keys/bus.json", "/etc/bus.env"].includes(file),
   isExecutable: (file) =>
     ["/opt/bin/cmd", "/opt/bin/dispatch-reply", "/home/a/bin/reply"].includes(
       file,
@@ -569,6 +573,7 @@ describe("replyCommandReadiness", () => {
     expect(replyCommandReadiness("cmd --from bus", HOST)).toEqual({
       ready: true,
       command: "/opt/bin/cmd --from bus",
+      sourcesChecked: false,
     });
   });
 
@@ -590,6 +595,7 @@ describe("replyCommandReadiness", () => {
     expect(replyCommandReadiness("/opt/bin/cmd", HOST)).toEqual({
       ready: true,
       command: "/opt/bin/cmd",
+      sourcesChecked: false,
     });
     expect(replyCommandReadiness("/opt/bin/missing", HOST)).toEqual({
       ready: false,
@@ -605,6 +611,7 @@ describe("replyCommandReadiness", () => {
       expect(replyCommandReadiness(configured, HOST)).toEqual({
         ready: true,
         command: "/home/a/bin/reply",
+        sourcesChecked: false,
       });
       const other = replyCommandReadiness(configured, {
         ...HOST,
@@ -660,11 +667,13 @@ describe("replyCommandReadiness", () => {
       expect(replyCommandReadiness("~/bin/reply")).toEqual({
         ready: true,
         command: join(homeA, "bin", "reply"),
+        sourcesChecked: false,
       });
       vi.stubEnv("PATH", join(homeA, "bin"));
       expect(replyCommandReadiness("reply")).toEqual({
         ready: true,
         command: join(homeA, "bin", "reply"),
+        sourcesChecked: false,
       });
       // A folder is not a program.
       expect(processHost.isExecutable(join(homeA, "bin"))).toBe(false);
@@ -677,6 +686,154 @@ describe("replyCommandReadiness", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  // Audit finding: a resolved path with a space is not what a shell would run.
+  it("refuses a program whose resolved path a shell would not take literally", () => {
+    const spaced: HostProbe = {
+      ...HOST,
+      home: "/tmp/home with space",
+      path: "/opt/my tools",
+      isExecutable: () => true,
+    };
+    for (const configured of ["~/bin/reply", "reply"]) {
+      const r = replyCommandReadiness(configured, spaced);
+      expect(r).toMatchObject({
+        ready: false,
+        diagnostic: expect.stringContaining(
+          "a path a shell would not take literally",
+        ),
+      });
+    }
+    expect(
+      replyCommandReadiness("/opt/bin/cmd\u00a0x", {
+        ...HOST,
+        isExecutable: () => true,
+      }).ready,
+    ).toBe(false);
+  });
+
+  // FINDING THE PROGRAM IS NOT READINESS. The case from review: the program is
+  // present, and the file it takes its credential from is not there under the
+  // HOME this process has.
+  describe("the files the reply command needs", () => {
+    const needs = (requires: string, over: Partial<HostProbe> = {}) =>
+      replyCommandReadiness("/opt/bin/cmd", { ...HOST, requires, ...over });
+
+    it("is ready, and says the sources were checked, when every listed file is readable", () => {
+      expect(needs("~/.keys/bus.json:/etc/bus.env")).toEqual({
+        ready: true,
+        command: "/opt/bin/cmd",
+        sourcesChecked: true,
+      });
+      // Empty entries are ignored; a list of only those is no list.
+      expect(needs(" : ")).toMatchObject({
+        ready: true,
+        sourcesChecked: false,
+      });
+    });
+
+    it("program present, credential source absent under this HOME: a diagnostic that says which", () => {
+      expect(needs("~/.keys/bus.json", { home: "/home/b" })).toEqual({
+        ready: false,
+        diagnostic: `This host's reply command was found (/opt/bin/cmd) and is not ready to answer: ${REPLY_REQUIRES_ENV} lists \`~/.keys/bus.json\`, and there is no readable file at /home/b/.keys/bus.json, as seen by this server process (HOME=/home/b). This server does not open that file.`,
+      });
+    });
+
+    it("stops at the first file that is missing", () => {
+      expect(
+        needs("/etc/bus.env:/etc/absent.env:~/.keys/bus.json"),
+      ).toMatchObject({
+        ready: false,
+        diagnostic: expect.stringContaining(
+          "no readable file at /etc/absent.env",
+        ),
+      });
+    });
+
+    it("refuses an entry it cannot place", () => {
+      expect(needs("~/.keys/bus.json", { home: undefined })).toMatchObject({
+        ready: false,
+        diagnostic: expect.stringContaining("this server process has no HOME"),
+      });
+      for (const entry of ["keys/bus.json", "$KEYS/bus.json", "~other/k"])
+        expect(needs(entry)).toMatchObject({
+          ready: false,
+          diagnostic: expect.stringContaining(
+            "not an absolute path and does not start at the home directory",
+          ),
+        });
+    });
+
+    it("is not asked about at all while the program is not found", () => {
+      const isReadable = vi.fn(() => true);
+      const r = replyCommandReadiness("/opt/bin/missing", {
+        ...HOST,
+        requires: "/etc/bus.env",
+        isReadable,
+      });
+      expect(r).toMatchObject({
+        ready: false,
+        diagnostic: expect.stringContaining("no executable file at"),
+      });
+      expect(isReadable).not.toHaveBeenCalled();
+    });
+
+    it("the real process: same program, credential file under one HOME only, and its contents never shown", async () => {
+      const root = mkdtempSync(join(tmpdir(), "reply-needs-"));
+      try {
+        const homeA = join(root, "a");
+        const homeB = join(root, "b");
+        const program = join(root, "bin", "reply");
+        mkdirSync(join(root, "bin"), { recursive: true });
+        mkdirSync(join(homeA, ".keys"), { recursive: true });
+        mkdirSync(homeB, { recursive: true });
+        writeFileSync(program, "#!/bin/sh\n");
+        chmodSync(program, 0o755);
+        writeFileSync(join(homeA, ".keys", "bus.json"), "SECRET-VALUE-123");
+        vi.stubEnv(REPLY_REQUIRES_ENV, "~/.keys/bus.json");
+
+        vi.stubEnv("HOME", homeA);
+        const ready = await dispatchNotice(RID, request(), SELF, program);
+        expect(ready).toContain(
+          `Answer it with the reply command: ${program} ${RID}`,
+        );
+        expect(ready).not.toContain("Only the program was checked");
+
+        vi.stubEnv("HOME", homeB);
+        const notice = await dispatchNotice(RID, request(), SELF, program);
+        const refusal = refusalText(RID, "RESPONSE_NOT_A_RESULT", program);
+        for (const text of [notice, refusal]) {
+          expect(text).toContain(`was found (${program}) and is not ready`);
+          expect(text).toContain(join(homeB, ".keys", "bus.json"));
+          expect(text).toContain(
+            "Leave this request unanswered until that is fixed.",
+          );
+          expect(text).not.toContain("Answer it with the reply command");
+          expect(text).not.toContain("SECRET-VALUE-123");
+        }
+        // A folder where the file should be is not a readable file.
+        mkdirSync(join(homeB, ".keys", "bus.json"), { recursive: true });
+        expect(replyCommandReadiness(program).ready).toBe(false);
+
+        // The slot stays free: prose is refused with nothing posted.
+        const bus = fakeBus(request());
+        await expect(
+          client(program).respond({ request_id: RID, body: "prose" }),
+        ).rejects.toThrow(/is not ready to answer/);
+        expect(bus.calls.map((c) => c.method)).toEqual(["GET"]);
+        expect(bus.state.responseCount).toBe(0);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it("says so when only the program was checked", async () => {
+      const notice = await dispatchNotice(RID, request(), SELF, "cmd", HOST);
+      expect(notice).toContain(
+        `Only the program was checked. The files it needs were not: ${REPLY_REQUIRES_ENV} is not set.`,
+      );
+    });
   });
 
   it("a notice on a host that is not ready gives the diagnostic and no command", async () => {

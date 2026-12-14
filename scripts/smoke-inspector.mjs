@@ -620,7 +620,12 @@ export function runGroup(command, args, opts) {
  * matched, which the case table checks. A request without the placeholder
  * bearer token is refused, so the server's credential path is exercised.
  *
- * @param {{ method: string, url: string, authorization?: string }} req
+ * A response posted to the fake's dispatch is accepted only when its body is
+ * the canonical result, as the dispatch's sender would require: so the smoke's
+ * "posted" case cannot pass on a response the sender would reject, and a prose
+ * response that reached the API would be answered 422, not accepted.
+ *
+ * @param {{ method: string, url: string, authorization?: string, body?: string }} req
  * @param {typeof SMOKE_AGENT} [agent]
  * @returns {{ status: number, body: unknown }}
  */
@@ -671,8 +676,29 @@ export function fakeReply(req, agent = SMOKE_AGENT) {
         : { id: m[1], body: "an ordinary request" };
     return ok("GET /v1/requests/:id", { id: m[1], request });
   }
-  m = pathname.match(/^\/v1\/requests\/[^/]+\/(claims|responses)$/);
-  if (req.method === "POST" && m) return ok(`POST /v1/requests/:id/${m[1]}`);
+  m = pathname.match(/^\/v1\/requests\/([^/]+)\/(claims|responses)$/);
+  if (req.method === "POST" && m) {
+    if (m[1] === SMOKE_DISPATCH.request && m[2] === "responses") {
+      let sent;
+      try {
+        sent = JSON.parse(req.body ?? "")?.body;
+      } catch {
+        sent = undefined;
+      }
+      if (sent !== SMOKE_DISPATCH.result)
+        return {
+          status: 422,
+          body: {
+            ok: false,
+            error: {
+              code: "NOT_THE_CANONICAL_RESULT",
+              message: "the fake's dispatch accepts only its canonical result",
+            },
+          },
+        };
+    }
+    return ok(`POST /v1/requests/:id/${m[2]}`);
+  }
   if (
     req.method === "POST" &&
     /^\/v1\/responses\/[^/]+\/ratings$/.test(pathname)
@@ -693,14 +719,20 @@ export function fakeReply(req, agent = SMOKE_AGENT) {
 export function startFakeMycelia(agent = SMOKE_AGENT) {
   return new Promise((resolve, reject) => {
     const server = createServer((req, res) => {
-      // Drain the body; the fake answers by route, not by content.
-      req.resume();
+      // The fake answers by route; the body matters for one route only, a
+      // response posted to the fake's dispatch (see fakeReply).
+      let sent = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk) => {
+        if (sent.length < 65536) sent += chunk;
+      });
       req.on("end", () => {
         const { status, body } = fakeReply(
           {
             method: req.method ?? "",
             url: req.url ?? "/",
             authorization: req.headers.authorization,
+            body: sent,
           },
           agent,
         );

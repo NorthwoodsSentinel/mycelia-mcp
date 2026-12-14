@@ -22,6 +22,9 @@
  *                                       answering a dispatch. Shown as text in
  *                                       the dispatch notice; never executed.
  *                                       See README.md, "Dispatches".
+ *   MYCELIA_DISPATCH_REPLY_REQUIRES   — optional: the files that command
+ *                                       needs. Checked for readability before
+ *                                       the command is shown; never opened.
  *
  * A dispatch (a request whose first line is `NOR129-DISPATCH v1`) is treated
  * specially by two tools: `mycelia_get_request` adds a notice saying how it

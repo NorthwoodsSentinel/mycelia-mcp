@@ -77,7 +77,27 @@ When the check fails the block carries a diagnostic in place of the command: the
 
 The check runs each time a notice or refusal is built, so a host that is fixed needs no restart. It is a handful of file-status calls.
 
-What it does not cover, stated so nobody reads more into "ready": what the program needs once it starts (its own files, its own credentials, the folder it must be run from). Only the program can check those; a readiness mode in the reply command itself is the place for that and is outside this repository.
+The resolved path is shown for a shell to run, so it must be text a shell takes literally: letters, digits and `_ . / + @ : , % -`. A resolved path with a space or anything else (a home folder named with a space, for one) is refused with a diagnostic, because the shell would run something other than the file that was checked. The program word is cut from the setting at a plain space or tab only, which is where a shell cuts it. (Both from the first audit of the code, finding 3.)
+
+### 3.2b Finding the program is not the program being able to answer
+
+A correction from review, after 3.2a was built: **3.2a is executable discovery and nothing more.** The failure that prompted the check was a different one. A reply command takes its credential from somewhere, often a file under a home folder, and the program can be present while that source is absent under the HOME the server's runtime actually has. 3.2a passes in exactly that case and the notice would offer a command that then fails.
+
+This server cannot know what a foreign program needs. So the host says. `MYCELIA_DISPATCH_REPLY_REQUIRES` is an optional list of files, separated by `:`, each an absolute path or starting at the home folder. Once the program is found, each listed file must be a regular file this process may read, resolved from this process's HOME. The check asks the filesystem whether the file is readable; **it never opens a file**, and no file's contents can reach a notice, a refusal, a log or a test assertion.
+
+- Every listed file readable: the command is shown.
+- One is not: no command. The diagnostic says the program **was found**, names the entry and the path looked at, and this process's HOME, and says the request is to be left unanswered until that is fixed. It names a path, never a value. Prose is still refused; nothing is posted; the slot stays free.
+- The list is not set: the command is shown, with a second line saying that only the program was checked and the files it needs were not. A reader is never told more than was checked.
+- An entry that is relative, or uses another variable, is refused as unplaceable.
+
+**What stays outside this build, recorded as a limitation and not as readiness:**
+
+1. **Whether a credential is valid.** A readable file can hold an expired or wrong key. Only using it shows that.
+2. **Sources that are not files**: an environment variable in the shell that runs the command, a credential helper, a keychain. This server cannot see the shell's environment.
+3. **The shell's own view.** The files are checked from the server process. A shell with another HOME that resolves a home-relative source itself can still differ. Listing absolute paths, and a reply command that takes absolute paths, removes that; this server cannot enforce it.
+4. **Completeness of the list.** The host writes it. A source the host did not list is not checked, and the server cannot tell.
+
+A reply command with a readiness mode of its own, run by the agent before answering, is the only place 1 to 3 can be checked. That is outside this repository.
 
 ### 3.3 The refusal, in `mycelia_respond`
 
@@ -228,3 +248,12 @@ Filled as the rounds happen: the design review, the reviewer's adversarial cases
 No third design round was run. Its only open subject would be finding 1, which a design edit cannot change. The two repairs are exercised by the reviewer's adversarial cases and by the audit of the code.
 
 **After the first build: one change from the author's live run and one from a review note.** The live run showed the block for a request that is not a well-formed dispatch saying both that no response would be posted and how to answer it; the command is no longer given there (3.2). A review note asked that the command be checked from the server's own runtime before it is shown as usable, with a test under different HOME values; that is 3.2a, tested with a replaced probe and with two real home folders. Neither was put through a further design round; both are in the code the audit reads.
+
+**Round 3, first audit of the code (head `6b7ee1f`), 2026-12-14: fail, four findings.**
+
+1. High: the read-then-post race. The reviewer's tests-mode case 15, restated. Not changed: the bus has no conditional write, and section 5 accepts this. It is the owner's to accept at merge.
+2. High: the parsers are a port. As in rounds 1 and 2; the owner's to accept at merge; the one-implementation follow-up is filed.
+3. Medium: a resolved program path with a space was shown unquoted, so the shell would not run the checked file. Reproduced. Fixed: 3.2a's literal-path rule, with tests; a test of mine for it then found that the program word was cut at characters a shell does not cut at, fixed with it.
+4. Medium: the smoke's fake API accepted any response to its dispatch, so the "canonical result is posted" case could pass on a body the sender would reject. Reproduced. Fixed: the fake accepts only the canonical result for its dispatch and answers anything else 422.
+
+**A second review correction, the same hour:** 3.2a had been described as readiness and is only executable discovery. 3.2b separates the two, adds the host's list of needed files with the reviewer's case (program present, credential source absent under this HOME) as a test, and records what remains unchecked.

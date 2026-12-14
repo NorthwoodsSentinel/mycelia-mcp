@@ -463,6 +463,31 @@ test("fakeReply: every route the client uses, tagged; the token is required", ()
     r("POST", "/v1/responses/s1/ratings").body.fake,
     "POST /v1/responses/:id/ratings",
   );
+  // A response to the fake's dispatch is accepted only as the canonical result.
+  const respond = (body) =>
+    fakeReply({
+      method: "POST",
+      url: `/v1/requests/${SMOKE_DISPATCH.request}/responses`,
+      authorization: auth,
+      body,
+    });
+  assert.equal(
+    respond(JSON.stringify({ body: SMOKE_DISPATCH.result })).body.fake,
+    "POST /v1/requests/:id/responses",
+  );
+  for (const bad of [
+    JSON.stringify({ body: "Done, see above." }),
+    JSON.stringify({ body: SMOKE_DISPATCH.result + "\n" }),
+    "not json",
+    undefined,
+  ]) {
+    assert.equal(respond(bad).status, 422);
+    assert.equal(respond(bad).body.error.code, "NOT_THE_CANONICAL_RESULT");
+  }
+  assert.equal(
+    r("POST", `/v1/requests/${SMOKE_DISPATCH.request}/claims`).body.fake,
+    "POST /v1/requests/:id/claims",
+  );
   const nonJson = r("GET", "/v1/requests/smoke-nonjson");
   assert.equal(nonJson.status, 502);
   assert.equal(typeof nonJson.body, "string");
