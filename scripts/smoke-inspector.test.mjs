@@ -20,6 +20,7 @@ import {
   INVOCATION_TIMEOUT_MS,
   MODERN_ERA_GATES,
   SMOKE_AGENT,
+  SMOKE_DISPATCH,
   calledTools,
   checkIntegrity,
   checkToolCoverage,
@@ -411,6 +412,7 @@ test("the server gets the placeholder identity and the fake's base URL only", ()
     MYCELIA_PERSONAL_KEY_SMOKE: SMOKE_AGENT.key,
     MYCELIA_PERSONAL_API_BASE: "http://127.0.0.1:1",
     MYCELIA_ENV_FILE: "none",
+    MYCELIA_DISPATCH_REPLY_COMMAND: "smoke-reply-command",
   });
   assert.match(SMOKE_AGENT.key, /placeholder/);
 });
@@ -431,6 +433,24 @@ test("fakeReply: every route the client uses, tagged; the token is required", ()
     target_id: "smoke-req-1",
   });
   assert.equal(r("GET", "/v1/requests/x1").body.fake, "GET /v1/requests/:id");
+  assert.deepEqual(r("GET", "/v1/requests/x1").body.data.request, {
+    id: "x1",
+    body: "an ordinary request",
+  });
+  const dispatch = r("GET", `/v1/requests/${SMOKE_DISPATCH.request}`).body.data
+    .request;
+  assert.equal(dispatch.client_ref, "SMOKE-DISPATCH-1");
+  assert.equal(dispatch.target_agent_id, "smoke-agent");
+  assert.match(
+    dispatch.body,
+    /^NOR129-DISPATCH v1\nID: SMOKE-DISPATCH-1\nTO: smoke\n/,
+  );
+  assert.match(
+    SMOKE_DISPATCH.result,
+    new RegExp(
+      `^NOR129-RESULT v1 id=SMOKE-DISPATCH-1 request=${SMOKE_DISPATCH.request} `,
+    ),
+  );
   assert.equal(
     r("POST", "/v1/requests/x1/claims").body.fake,
     "POST /v1/requests/:id/claims",

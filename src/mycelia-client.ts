@@ -29,11 +29,25 @@
  *   POST   /v1/requests/{request_id}/responses
  *   POST   /v1/responses/{response_id}/ratings
  *   GET    /v1/feed
+ *
+ * One call does more than build a request: `respond` reads the request it is
+ * answering first, and refuses before the POST when that request is a dispatch
+ * and the response is not one its sender would read (`./dispatch.ts`, and
+ * docs/DESIGN-nor-838-reply-gate.md). The check is here and not in the tool so
+ * that every caller of the method is covered.
  */
 
 import { lstatSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import {
+  REPLY_COMMAND_ENV,
+  ResponseRefused,
+  type Self,
+  judgeResponse,
+  refusalText,
+  requestOf,
+} from "./dispatch.ts";
 
 /** Where the key file is when `MYCELIA_ENV_FILE` does not name one. */
 export const DEFAULT_FLEET_KEY_FILE = "~/.config/fleet/mycelia.env";
@@ -182,6 +196,8 @@ export interface MyceliaConfig {
   apiKey: string;
   baseUrl: string;
   agentName: string;
+  /** The host's command for answering a dispatch, shown as text only. Optional. */
+  dispatchReplyCommand?: string;
 }
 
 export interface ScopeClaim {
@@ -268,7 +284,13 @@ export class MyceliaClient {
       throw new Error(`MYCELIA_PERSONAL_AGENT_ID_${upper} is not set`);
     if (!apiKey) throw new Error(`MYCELIA_PERSONAL_KEY_${upper} is not set`);
     if (!baseUrl) throw new Error("MYCELIA_PERSONAL_API_BASE is not set");
-    return new MyceliaClient({ agentId, apiKey, baseUrl, agentName: upper });
+    return new MyceliaClient({
+      agentId,
+      apiKey,
+      baseUrl,
+      agentName: upper,
+      dispatchReplyCommand: process.env[REPLY_COMMAND_ENV],
+    });
   }
 
   get agentId(): string {
@@ -277,6 +299,15 @@ export class MyceliaClient {
 
   get agentName(): string {
     return this.config.agentName;
+  }
+
+  /** This server's own identity, as the dispatch checks need it. */
+  get self(): Self {
+    return { agentId: this.config.agentId, agentName: this.config.agentName };
+  }
+
+  get dispatchReplyCommand(): string | undefined {
+    return this.config.dispatchReplyCommand;
   }
 
   private scopeClaim(tier: ScopeClaim["tier"] = "public"): ScopeClaim {
@@ -436,20 +467,39 @@ export class MyceliaClient {
     );
   }
 
-  respond(opts: {
+  /**
+   * Post a response, after reading the request it answers. Throws
+   * `ResponseRefused`, with nothing posted, when the request could not be read
+   * or is a dispatch this response would not be accepted for.
+   */
+  async respond(opts: {
     request_id: string;
     body: string;
     confidence?: number;
     response_type?: string;
     tier?: ScopeClaim["tier"];
   }): Promise<MyceliaResponse> {
+    const id = assertSafeId(opts.request_id, "request_id");
+    const command = this.config.dispatchReplyCommand;
+    const got = await this.getRequest(id);
+    const stored = requestOf(got);
+    if (!stored)
+      throw new ResponseRefused(
+        refusalText(id, "REQUEST_UNREADABLE", command, got.error?.code),
+        "REQUEST_UNREADABLE",
+      );
+    const verdict = await judgeResponse(id, stored, opts.body, this.self);
+    if (!verdict.post)
+      throw new ResponseRefused(
+        refusalText(id, verdict.reason, command),
+        verdict.reason,
+      );
     const body: Record<string, unknown> = {
       body: opts.body,
       response_type: opts.response_type ?? "answer",
       scope_claim: this.scopeClaim(opts.tier),
     };
     if (opts.confidence !== undefined) body.confidence = opts.confidence;
-    const id = assertSafeId(opts.request_id, "request_id");
     return this.request(
       "POST",
       `/v1/requests/${encodeURIComponent(id)}/responses`,

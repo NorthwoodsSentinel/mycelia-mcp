@@ -86,6 +86,7 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -147,6 +148,27 @@ export const SMOKE_AGENT = {
 };
 /** The request id the fake's feed reports as created by the smoke agent. */
 const REQ = "smoke-req-1";
+
+/**
+ * The fake's one dispatch (NOR-838): a request whose body is a NOR129 envelope
+ * addressed to the smoke agent. Synthetic throughout. `mycelia_get_request`
+ * must add its notice for it, and `mycelia_respond` must refuse prose for it
+ * and post the canonical result. The rules are in src/dispatch.ts.
+ */
+export const SMOKE_DISPATCH = (() => {
+  const request = "5a0ce000-0000-4000-8000-000000000838";
+  const id = "SMOKE-DISPATCH-1";
+  const payload = "A synthetic payload for the smoke.";
+  const hash = createHash("sha256").update(payload).digest("hex");
+  return {
+    request,
+    id,
+    /** The command the server under test is told to show; never run. */
+    command: "smoke-reply-command",
+    body: `NOR129-DISPATCH v1\nID: ${id}\nTO: ${SMOKE_AGENT.name.toLowerCase()}\nAUTHORITY: NONE\nPAYLOAD-SHA256: ${hash}\n\n${payload}`,
+    result: `NOR129-RESULT v1 id=${id} request=${request} payload_sha256=${hash} state=COMPLETE\n\nCHECKPOINT: ${id}\nFINISHED: the smoke\nSTATE: COMPLETE\nRESULT: a synthetic result\nNEXT: nothing`,
+  };
+})();
 
 /**
  * Every request the smoke makes. `args` are the Inspector options after the
@@ -215,7 +237,32 @@ export const CASES = [
     exit: 0,
     result: { ok: false },
   },
+  // A dispatch (NOR-838). The notice is a second text item, so this case is
+  // judged by what stdout contains, not by the one-item `result` reader.
+  {
+    name: "tools/call mycelia_get_request: a dispatch gets the notice and the reply command",
+    args: callArgs("mycelia_get_request", {
+      request_id: SMOKE_DISPATCH.request,
+    }),
+    exit: 0,
+    expect: `Answer it with the reply command: ${SMOKE_DISPATCH.command} ${SMOKE_DISPATCH.request}`,
+  },
+  {
+    name: "tools/call mycelia_respond: the canonical result is posted to a dispatch",
+    args: callArgs("mycelia_respond", {
+      request_id: SMOKE_DISPATCH.request,
+      body: SMOKE_DISPATCH.result,
+    }),
+    exit: 0,
+    result: { ok: true, fake: "POST /v1/requests/:id/responses" },
+  },
   // Refusals.
+  refusal(
+    "mycelia_respond: prose is not posted to a dispatch",
+    "mycelia_respond",
+    { request_id: SMOKE_DISPATCH.request, body: "Done, see above." },
+    { expect: "Response not posted (RESPONSE_NOT_A_RESULT)" },
+  ),
   refusal("mycelia_get_request: a path-traversal id", "mycelia_get_request", {
     request_id: "../../etc/passwd",
   }),
@@ -428,6 +475,7 @@ export function serverEnv(apiBase, agent = SMOKE_AGENT) {
     [`MYCELIA_PERSONAL_KEY_${agent.name}`]: agent.key,
     MYCELIA_PERSONAL_API_BASE: apiBase,
     MYCELIA_ENV_FILE: "none",
+    MYCELIA_DISPATCH_REPLY_COMMAND: SMOKE_DISPATCH.command,
   };
 }
 
@@ -604,7 +652,20 @@ export function fakeReply(req, agent = SMOKE_AGENT) {
   if (req.method === "GET" && m) {
     if (m[1] === "smoke-nonjson")
       return { status: 502, body: "<html>bad gateway</html>" };
-    return ok("GET /v1/requests/:id", { id: m[1] });
+    // `request` is the shape the real API answers with; `mycelia_respond`
+    // reads it before it posts and refuses when it is absent.
+    const request =
+      m[1] === SMOKE_DISPATCH.request
+        ? {
+            id: m[1],
+            body: SMOKE_DISPATCH.body,
+            client_ref: SMOKE_DISPATCH.id,
+            target_agent_id: agent.id,
+            max_responses: 1,
+            request_type: "second-opinion",
+          }
+        : { id: m[1], body: "an ordinary request" };
+    return ok("GET /v1/requests/:id", { id: m[1], request });
   }
   m = pathname.match(/^\/v1\/requests\/[^/]+\/(claims|responses)$/);
   if (req.method === "POST" && m) return ok(`POST /v1/requests/:id/${m[1]}`);

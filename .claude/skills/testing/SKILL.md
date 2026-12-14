@@ -28,6 +28,7 @@ In this repo: adapted from the MCP Inspector's `testing` skill (`modelcontextpro
 | --- | --- | --- |
 | A tool, or anything in `src/index.ts` | `src/index.test.ts` | nothing: the file is already listed |
 | A Mycelia API call, or anything in `src/mycelia-client.ts` | `src/mycelia-client.test.ts` | nothing |
+| What makes a request a dispatch, the notice, or a refusal (`src/dispatch.ts`) | `src/dispatch.test.ts` | nothing |
 | A new module in `src/` | beside it, `src/<name>.test.ts` | `test.include` in `vitest.config.ts` |
 | A guard or helper under `scripts/` | beside it, `scripts/<name>.test.mjs` (or `scripts/lib/`) | `test:scripts` in `package.json` |
 | The server end to end, through a real client | not a unit test: a case in the smoke (`/client-smoke`, and `/project-structure` for the case table) | `CASES` in `scripts/smoke-inspector.mjs` |
